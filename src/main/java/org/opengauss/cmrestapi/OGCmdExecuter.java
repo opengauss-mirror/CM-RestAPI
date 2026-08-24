@@ -18,7 +18,10 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -34,11 +37,21 @@ import org.slf4j.LoggerFactory;
  * Created on: 2022/09/08
  */
 public class OGCmdExecuter {
+    private final String envFile;
     private final String SOURCE_ENV_CMD;
+    private static final String EXEC_WITH_ENV_SCRIPT =
+            "readonly _CMRESTAPI_ENV_FILE=\"$1\"; shift; "
+            + "readonly -a _CMRESTAPI_COMMAND=(\"$@\"); set --; "
+            + "source \"$_CMRESTAPI_ENV_FILE\"; \"${_CMRESTAPI_COMMAND[@]}\"";
+    private static final String READ_ENV_VARIABLE_SCRIPT =
+            "readonly _CMRESTAPI_ENV_FILE=\"$1\"; "
+            + "readonly _CMRESTAPI_ENV_NAME=\"$2\"; shift 2; set --; "
+            + "source \"$_CMRESTAPI_ENV_FILE\"; printf '%s\\n' \"${!_CMRESTAPI_ENV_NAME}\"";
     private static Logger logger = LoggerFactory.getLogger(OGCmdExecuter.class);
 
     public OGCmdExecuter(String envFile) {
-        this.SOURCE_ENV_CMD = "source " + envFile + "; ";
+        this.envFile = Paths.get(envFile).toAbsolutePath().toString();
+        this.SOURCE_ENV_CMD = "source " + quoteShellArgument(this.envFile) + "; ";
     }
 
     /**
@@ -65,14 +78,16 @@ public class OGCmdExecuter {
      * CmdResult
      */
     public static CmdResult execCmd(String command) {
-        logger.debug("Excuting command: {}.",command);
-        String[] cmd = new String[]{"/bin/sh", "-c", command};
+        return execCmd(new String[]{"/bin/sh", "-c", command});
+    }
+
+    private static CmdResult execCmd(String[] command) {
+        logger.debug("Executing command: {}.", command[0]);
         Process process = null;
         try {
-            process = Runtime.getRuntime().exec(cmd);
+            process = Runtime.getRuntime().exec(command);
         } catch (IOException e) {
-            e.printStackTrace();
-            logger.error("Exception happend when excute shell command: {}.\nDetail:\n{}", command, e);
+            logger.error("Exception happened when executing command: {}.", command[0], e);
             return null;
         }
         try (BufferedReader br = new BufferedReader(
@@ -87,9 +102,53 @@ public class OGCmdExecuter {
             logger.debug("Result:\nstatusCode: {}\nresultString: {}", statusCode, resultString);
             return new CmdResult(statusCode, resultString);
         } catch (IOException | InterruptedException exp) {
-            logger.error("Exception happend when excute shell command: {}.\nDetail:\n{}", command, exp);
+            if (exp instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            logger.error("Exception happened when executing command: {}.", command[0], exp);
         }
         return null;
+    }
+
+    /**
+     * Loads the trusted CM environment and executes the supplied argv without
+     * interpolating any argument into shell source.
+     */
+    public static CmdResult execCommandWithEnv(String envFile, String... arguments) {
+        if (envFile == null || arguments == null || arguments.length == 0) {
+            return new CmdResult(-1, "Environment file and command are required");
+        }
+        List<String> command = new ArrayList<>();
+        command.add("/bin/bash");
+        command.add("-c");
+        command.add(EXEC_WITH_ENV_SCRIPT);
+        command.add("cmrestapi");
+        command.add(Paths.get(envFile).toAbsolutePath().toString());
+        for (String argument : arguments) {
+            command.add(argument);
+        }
+        return execCmd(command.toArray(new String[0]));
+    }
+
+    /**
+     * Reads a variable set by the trusted environment file, including variables
+     * which are not exported by that file.
+     */
+    public static CmdResult readEnvironmentVariable(String envFile, String variableName) {
+        if (envFile == null || variableName == null
+                || !variableName.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+            return new CmdResult(-1, "Environment file and variable name are required");
+        }
+        return execCmd(new String[]{"/bin/bash", "-c", READ_ENV_VARIABLE_SCRIPT,
+                "cmrestapi", Paths.get(envFile).toAbsolutePath().toString(), variableName});
+    }
+
+    private CmdResult execWithEnv(String... arguments) {
+        return execCommandWithEnv(envFile, arguments);
+    }
+
+    private static String quoteShellArgument(String value) {
+        return "'" + value.replace("'", "'\"'\"'") + "'";
     }
     
     private String getCmctlCmd(String action, String options) {
@@ -198,18 +257,20 @@ public class OGCmdExecuter {
      * CmdResult
      */
     private CmdResult cmctlDdb(String action, boolean hasPrefix, String key, String value) {
-        String cmd = SOURCE_ENV_CMD + "cm_ctl ddb ";
+        List<String> command = new ArrayList<>();
+        command.add("cm_ctl");
+        command.add("ddb");
         if (hasPrefix) {
-            cmd += "--prefix ";
+            command.add("--prefix");
         }
-        cmd += action;
+        command.add(action);
         if (!"--cluster_info".equals(action) && !"--leader_info".equals(action)) {
-            cmd += " " + key;
+            command.add(key);
             if ("--put".equals(action)) {
-                cmd += " " + value;
+                command.add(value);
             }
         }
-        return execCmd(cmd);
+        return execWithEnv(command.toArray(new String[0]));
     }
 
     /**
@@ -261,16 +322,16 @@ public class OGCmdExecuter {
     public CmdResult setCmAgentConfig(String key, String value) {
         String trimmedKey = (key != null) ? key.trim() : "";
         String trimmedValue = (value != null) ? value.trim() : "";
-        String cmd = SOURCE_ENV_CMD + "cm_ctl set --param --agent -k \"" + trimmedKey + "=" + trimmedValue + "\"";
-        return execCmd(cmd);
+        return execWithEnv("cm_ctl", "set", "--param", "--agent", "-k",
+                trimmedKey + "=" + trimmedValue);
     }
 
     // set cm server config
     public CmdResult setCmServerConfig(String key, String value) {
         String trimmedKey = (key != null) ? key.trim() : "";
         String trimmedValue = (value != null) ? value.trim() : "";
-        String cmd = SOURCE_ENV_CMD + "cm_ctl set --param --server -k \"" + trimmedKey + "=" + trimmedValue + "\"";
-        return execCmd(cmd);
+        return execWithEnv("cm_ctl", "set", "--param", "--server", "-k",
+                trimmedKey + "=" + trimmedValue);
     }
 
     // get cm config
@@ -299,8 +360,7 @@ public class OGCmdExecuter {
 
     // set gr config
     public CmdResult setGrConfig(String key, String value) {
-        String cmd = SOURCE_ENV_CMD + getGrcmdCmd("setcfg ", "-n " + key + " -v " + value) + " -s both";
-        return execCmd(cmd);
+        return execWithEnv("grcmd", "setcfg", "-n", key, "-v", value, "-s", "both");
     }
 
     // get gr config

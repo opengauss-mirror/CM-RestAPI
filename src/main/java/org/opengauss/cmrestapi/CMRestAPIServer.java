@@ -1640,8 +1640,8 @@ public class CMRestAPIServer {
             String grHome = System.getenv("GR_HOME");
 
             if ((grHome == null || grHome.trim().isEmpty()) && CMRestAPI.envFile != null) {
-                String cmd = "source " + CMRestAPI.envFile + "; echo $GR_HOME";
-                CmdResult cmdResult = OGCmdExecuter.execCmd(cmd);
+                CmdResult cmdResult = OGCmdExecuter.readEnvironmentVariable(
+                        CMRestAPI.envFile, "GR_HOME");
                 if (cmdResult != null && cmdResult.statusCode == 0
                         && cmdResult.resultString != null && !cmdResult.resultString.trim().isEmpty()) {
                     grHome = cmdResult.resultString.trim();
@@ -1778,8 +1778,8 @@ public class CMRestAPIServer {
             @RequestParam(value = "name", required = true) String name,
             @RequestParam(value = "value", required = true) String value) {
         String clientIp = getClientIp(request);
-        logger.info("Received set cm config request from {}, mode: {}, name: {}, value: {}",
-                clientIp, mode, name, value);
+        logger.info("Received set cm config request from {}, mode: {}, name: {}",
+                clientIp, mode, name);
 
         if (!checkAppWhiteList(clientIp)) {
             logger.error(HttpStatus.UNAUTHORIZED.toString() + "client " + clientIp);
@@ -1812,7 +1812,6 @@ public class CMRestAPIServer {
         // Trim name and value to avoid leading/trailing spaces
         String trimmedName = name.trim();
         String trimmedValue = (value != null) ? value.trim() : "";
-
         // Validate parameter name format (only alphanumeric and underscore, cannot start/end with underscore)
         if (!trimmedName.matches("^[a-zA-Z0-9][a-zA-Z0-9_]*[a-zA-Z0-9]$|^[a-zA-Z0-9]$")) {
             return buildErrorResponse(400, "Invalid parameter name format. Parameter name can only contain letters, numbers, and underscores, and cannot start or end with underscore", HttpStatus.BAD_REQUEST);
@@ -1887,8 +1886,7 @@ public class CMRestAPIServer {
             @RequestParam(value = "name", required = true) String name,
             @RequestParam(value = "value", required = true) String value) {
         String clientIp = getClientIp(request);
-        logger.info("Received set oGRecorder config request from {}, name: {}, value: {}",
-                clientIp, name, value);
+        logger.info("Received set oGRecorder config request from {}, name: {}", clientIp, name);
 
         if (!checkAppWhiteList(clientIp)) {
             logger.error(HttpStatus.UNAUTHORIZED.toString() + "client " + clientIp);
@@ -1911,7 +1909,6 @@ public class CMRestAPIServer {
         if (nameValidationError.isPresent()) {
             return nameValidationError.get();
         }
-
         try {
             CmdResult setResult = ogCmdExcuter.setGrConfig(name, value);
             if (setResult.statusCode != 0) {
