@@ -22,6 +22,10 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.HashSet;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -127,24 +131,22 @@ public class CMRestAPI {
     }
     
     private static void checkEnvfileAndDataPath() {
-        File envFileFile = new File(envFile);
-        if (!envFileFile.isFile()) {
+        Path envPath;
+        try {
+            envPath = Paths.get(envFile).toAbsolutePath();
+        } catch (InvalidPathException | SecurityException exception) {
+            logger.error("{} is not a valid path!", envFile);
+            System.exit(ErrorCode.EINVAL.getCode());
+            return;
+        }
+        if (!Files.isRegularFile(envPath)) {
             logger.error("{} is not a file!", envFile);
             System.exit(ErrorCode.EISDIR.getCode());
         }
-        if (!envFileFile.exists()) {
-            logger.error("{} is not exist!", envFile);
-            System.exit(ErrorCode.ENOENT.getCode());
-        }
-        String cmd;
-        CmdResult cmdResult;
-        if (isOGRecorder) {
-            cmd = "source " + envFile + "; grcmd -v";
-            cmdResult = OGCmdExecuter.execCmd(cmd);
-        } else {
-            cmd = "source " + envFile + "; gaussdb -V";
-            cmdResult = OGCmdExecuter.execCmd(cmd);
-        }
+        envFile = envPath.toString();
+        CmdResult cmdResult = isOGRecorder
+                ? OGCmdExecuter.execCommandWithEnv(envFile, "grcmd", "-v")
+                : OGCmdExecuter.execCommandWithEnv(envFile, "gaussdb", "-V");
         if (cmdResult == null || cmdResult.statusCode != 0) {
             logger.error("env file {} is invalid!", envFile);
             System.exit(ErrorCode.EINVAL.getCode());
@@ -234,6 +236,10 @@ public class CMRestAPI {
         for (int i = 0; i < argsLen; ++i) {
             switch (args[i]) {
             case "-e":
+                if (i + 1 >= argsLen) {
+                    logger.error("-e envFile is needed!");
+                    System.exit(ErrorCode.EINVAL.getCode());
+                }
                 envFile = args[++i];
                 break;
             case "-w":
@@ -246,6 +252,10 @@ public class CMRestAPI {
                 System.out.println("option " + args[i] + " is not support");
                 System.exit(ErrorCode.EINVAL.getCode());
             }
+        }
+        if (envFile == null || envFile.trim().isEmpty()) {
+            System.out.println("-e envFile is needed!");
+            System.exit(ErrorCode.EINVAL.getCode());
         }
     }
 
