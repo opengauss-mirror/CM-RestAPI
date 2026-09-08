@@ -20,8 +20,8 @@ import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileReader;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -72,8 +72,8 @@ public class CMRestAPI {
      * @Description:
      * Main entry.
      * @param args
-     *  -e enfFile
-     *  [-w appWhiteListFile]
+     *  -e envFile
+     *  -w appWhiteListFile
      */
     public static void main(String[] args) {
         parseAndCheckCmdLine(args);
@@ -88,10 +88,8 @@ public class CMRestAPI {
             System.exit(ErrorCode.ESRCH.getCode());
         }
         getClusterStaticInfo();
-        if (appWhiteListFile != null) {
-            checkAppWhiteListFile();
-            getAppWhiteList();
-        }
+        checkAppWhiteListFile();
+        getAppWhiteList();
 
         new Role2PrimaryMonitor().start();
         new InfoQueryThread().start();
@@ -191,12 +189,18 @@ public class CMRestAPI {
         } else {
             appWhiteList.clear();
         }
-        try (BufferedReader br = new BufferedReader(new FileReader(appWhiteListFile))) {
-            String line = null;
+        File whiteListFile = new File(appWhiteListFile);
+        long modified = whiteListFile.lastModified();
+        try (BufferedReader br = Files.newBufferedReader(whiteListFile.toPath(), StandardCharsets.UTF_8)) {
+            String line;
             while ((line = br.readLine()) != null) {
-                appWhiteList.add(line);
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    continue;
+                }
+                appWhiteList.add(trimmed);
             }
-            br.close();
+            lastModified = modified;
         } catch (IOException e) {
             appWhiteList = null;
             logger.error(e.getMessage());
@@ -229,8 +233,8 @@ public class CMRestAPI {
     
     private static void parseAndCheckCmdLine(String[] args) {
         int argsLen = args.length;
-        if (argsLen < 2) {
-            System.out.println("-e envFile is needed!");
+        if (argsLen < 4) {
+            logger.error("-e envFile and -w appWhiteListFile are required!");
             System.exit(ErrorCode.EINVAL.getCode());
         }
         for (int i = 0; i < argsLen; ++i) {
@@ -243,18 +247,26 @@ public class CMRestAPI {
                 envFile = args[++i];
                 break;
             case "-w":
+                if (i + 1 >= argsLen) {
+                    logger.error("-w appWhiteListFile is required!");
+                    System.exit(ErrorCode.EINVAL.getCode());
+                }
                 appWhiteListFile = args[++i];
                 break;
             case "-g":
                 isOGRecorder = true;
                 break;
             default:
-                System.out.println("option " + args[i] + " is not support");
+                logger.error("option {} is not support", args[i]);
                 System.exit(ErrorCode.EINVAL.getCode());
             }
         }
         if (envFile == null || envFile.trim().isEmpty()) {
-            System.out.println("-e envFile is needed!");
+            logger.error("-e envFile is required!");
+            System.exit(ErrorCode.EINVAL.getCode());
+        }
+        if (appWhiteListFile == null || appWhiteListFile.trim().isEmpty()) {
+            logger.error("-w appWhiteListFile is required!");
             System.exit(ErrorCode.EINVAL.getCode());
         }
     }

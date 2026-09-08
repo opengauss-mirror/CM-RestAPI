@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -38,7 +39,6 @@ import org.slf4j.LoggerFactory;
  */
 public class OGCmdExecuter {
     private final String envFile;
-    private final String SOURCE_ENV_CMD;
     private static final String EXEC_WITH_ENV_SCRIPT =
             "readonly _CMRESTAPI_ENV_FILE=\"$1\"; shift; "
             + "readonly -a _CMRESTAPI_COMMAND=(\"$@\"); set --; "
@@ -51,7 +51,6 @@ public class OGCmdExecuter {
 
     public OGCmdExecuter(String envFile) {
         this.envFile = Paths.get(envFile).toAbsolutePath().toString();
-        this.SOURCE_ENV_CMD = "source " + quoteShellArgument(this.envFile) + "; ";
     }
 
     /**
@@ -125,6 +124,9 @@ public class OGCmdExecuter {
         command.add("cmrestapi");
         command.add(Paths.get(envFile).toAbsolutePath().toString());
         for (String argument : arguments) {
+            if (argument == null) {
+                return new CmdResult(-1, "Command argument must not be null");
+            }
             command.add(argument);
         }
         return execCmd(command.toArray(new String[0]));
@@ -147,16 +149,12 @@ public class OGCmdExecuter {
         return execCommandWithEnv(envFile, arguments);
     }
 
-    private static String quoteShellArgument(String value) {
-        return "'" + value.replace("'", "'\"'\"'") + "'";
-    }
-    
-    private String getCmctlCmd(String action, String options) {
-        return "cm_ctl " + action + " " + options;
-    }
-
-    private String getGrcmdCmd(String action, String options) {
-        return "grcmd " + action + " " + options;
+    private CmdResult execWithTimeout(int seconds, String... arguments) {
+        String[] command = new String[arguments.length + 2];
+        command[0] = "timeout";
+        command[1] = String.valueOf(seconds);
+        System.arraycopy(arguments, 0, command, 2, arguments.length);
+        return execWithEnv(command);
     }
 
     /**
@@ -167,9 +165,7 @@ public class OGCmdExecuter {
      * CmdResult
      */
     public CmdResult gsctlQuery() {
-        String cmd = SOURCE_ENV_CMD + "timeout 5 "
-                + "gs_ctl query -D " + CMRestAPI.dataPath;
-        return execCmd(cmd);
+        return execWithTimeout(5, "gs_ctl", "query", "-D", CMRestAPI.dataPath);
     }
 
     /**
@@ -180,23 +176,9 @@ public class OGCmdExecuter {
      * CmdResult
      */
     public CmdResult cmctlQuery() {
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("query", " -Cvipdw");
-        return execCmd(cmd);
+        return execWithEnv("cm_ctl", "query", "-Cvipdw");
     }
-    
-    /**
-     * @Title: cmctlQuery
-     * @Description:
-     * cm_ctl query with options
-     * @param options
-     * @return
-     * CmdResult
-     */
-    public CmdResult cmctlQuery(String options) {
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("query", options);
-        return execCmd(cmd);
-    }
-    
+
     /**
      * @Title: cmctlViewNode
      * @Description:
@@ -206,25 +188,21 @@ public class OGCmdExecuter {
      * CmdResult
      */
     public CmdResult cmctlViewNode(String nodeId) {
-        String options = "";
-        if (nodeId == null || !"".equals(nodeId) ) {
-            options = "-n " + nodeId;
+        if (nodeId == null || nodeId.isEmpty()) {
+            return execWithTimeout(5, "cm_ctl", "view");
         }
-        String cmd = SOURCE_ENV_CMD + "timeout 5 " + getCmctlCmd("view", options);
-        return execCmd(cmd);
+        return execWithTimeout(5, "cm_ctl", "view", "-n", nodeId);
     }
     
     /**
      * @Title: cmctlViewAll
      * @Description:
-     * Execute cm_ctl view -n nodeId
-     * @param nodeId
+     * Execute cm_ctl view
      * @return
      * CmdResult
      */
     public CmdResult cmctlViewAll() {
-        String cmd = SOURCE_ENV_CMD + "timeout 5 " + getCmctlCmd("view", null);
-        return execCmd(cmd);
+        return execWithTimeout(5, "cm_ctl", "view");
     }
     
     /**
@@ -235,8 +213,7 @@ public class OGCmdExecuter {
      * CmdResult
      */
     public CmdResult cmctlViewNative() {
-        String cmd = SOURCE_ENV_CMD + "timeout 5 " + getCmctlCmd("view", "-N");
-        return execCmd(cmd);
+        return execWithTimeout(5, "cm_ctl", "view", "-N");
     }
 
     /**
@@ -298,14 +275,12 @@ public class OGCmdExecuter {
 
     // reload cm agent config
     public CmdResult reloadCmAgentConfig() {
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("reload ", " --param --agent");
-        return execCmd(cmd);
+        return execWithEnv("cm_ctl", "reload", "--param", "--agent");
     }
 
     // reload cm server config
     public CmdResult reloadCmServerConfig() {
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("reload ", " --param --server");
-        return execCmd(cmd);
+        return execWithEnv("cm_ctl", "reload", "--param", "--server");
     }
 
     // set cm config
@@ -346,16 +321,37 @@ public class OGCmdExecuter {
 
     // get cm agent config
     public CmdResult getCmAgentConfig(String key) {
-        // cm_ctl list --param --agent | grep key
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("list --param --agent | grep " + key, "");
-        return execCmd(cmd);
+        CmdResult listResult = execWithEnv("cm_ctl", "list", "--param", "--agent");
+        return filterConfigByKey(listResult, key).orElse(null);
     }
 
     // get cm server config
     public CmdResult getCmServerConfig(String key) {
-        // cm_ctl list --param --server | grep key
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("list --param --server | grep " + key, "");
-        return execCmd(cmd);
+        CmdResult listResult = execWithEnv("cm_ctl", "list", "--param", "--server");
+        return filterConfigByKey(listResult, key).orElse(null);
+    }
+
+    private Optional<CmdResult> filterConfigByKey(CmdResult listResult, String key) {
+        if (listResult == null) {
+            return Optional.empty();
+        }
+        if (listResult.resultString == null || listResult.resultString.isEmpty()) {
+            return Optional.of(listResult);
+        }
+        String searchKey = (key != null) ? key.trim() : "";
+        if (searchKey.isEmpty()) {
+            return Optional.of(new CmdResult(listResult.statusCode, ""));
+        }
+        StringBuilder filtered = new StringBuilder();
+        for (String line : listResult.resultString.split("\\R")) {
+            if (line.contains(searchKey)) {
+                if (filtered.length() > 0) {
+                    filtered.append(System.lineSeparator());
+                }
+                filtered.append(line);
+            }
+        }
+        return Optional.of(new CmdResult(listResult.statusCode, filtered.toString()));
     }
 
     // set gr config
@@ -365,44 +361,40 @@ public class OGCmdExecuter {
 
     // get gr config
     public CmdResult getGrConfig(String key) {
-        String cmd = SOURCE_ENV_CMD + getGrcmdCmd("getcfg ", "-n " + key);
-        return execCmd(cmd);
+        return execWithEnv("grcmd", "getcfg", "-n", key);
     }
 
     // stop cluster
     public CmdResult stopCluster() {
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("stop", "");
-        return execCmd(cmd);
+        return execWithEnv("cm_ctl", "stop");
     }
 
     // stop node
     public CmdResult stopNode(String nodeId) {
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("stop -n ", nodeId);
-        return execCmd(cmd);
+        return execWithEnv("cm_ctl", "stop", "-n", nodeId);
     }
 
     // start cluster
     public CmdResult startCluster() {
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("start", "");
-        return execCmd(cmd);
+        return execWithEnv("cm_ctl", "start");
     }
 
     // start node
     public CmdResult startNode(String nodeId) {
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("start -n ", nodeId);
-        return execCmd(cmd);
+        return execWithEnv("cm_ctl", "start", "-n", nodeId);
     }
 
     // switchover
     public CmdResult cmctlSwitchover(String nodeId) {
-        String option;
         if (CMRestAPI.isOGRecorder) {
-            option = "";
-        } else {
-            option = " -D $PGDATA";
+            return execWithEnv("cm_ctl", "switchover", "-n", nodeId);
         }
-        String cmd = SOURCE_ENV_CMD + getCmctlCmd("switchover -n ", nodeId) + option;
-        return execCmd(cmd);
+        CmdResult pgData = readEnvironmentVariable(envFile, "PGDATA");
+        if (pgData == null || pgData.statusCode != 0
+                || pgData.resultString == null || pgData.resultString.trim().isEmpty()) {
+            return new CmdResult(-1, "PGDATA is not set");
+        }
+        return execWithEnv("cm_ctl", "switchover", "-n", nodeId, "-D", pgData.resultString.trim());
     }
 
     // switchover node
@@ -412,8 +404,7 @@ public class OGCmdExecuter {
 
     // get gr data usage result
     public CmdResult grcmdDataUsage() {
-        String cmd = SOURCE_ENV_CMD + getGrcmdCmd("datausage", "");
-        return execCmd(cmd);
+        return execWithEnv("grcmd", "datausage");
     }
 
     // get gr data usage
@@ -423,14 +414,12 @@ public class OGCmdExecuter {
 
     // get gr status
     public CmdResult getstatus() {
-        String cmd = SOURCE_ENV_CMD + getGrcmdCmd("getstatus", "");
-        return execCmd(cmd);
+        return execWithEnv("grcmd", "getstatus");
     }
 
     // get gr performance
     public CmdResult performance() {
-        String cmd = SOURCE_ENV_CMD + getGrcmdCmd("ts", "");
-        return execCmd(cmd);
+        return execWithEnv("grcmd", "ts");
     }
     /**
      * @Title: cmctlDdbGet
@@ -520,7 +509,8 @@ public class OGCmdExecuter {
      */
     public Map<String, String> getRecvAddrList() {
         CmdResult cmdResult = cmctlDdbGetPrefix(CMRestAPI.PREFIX);
-        if (cmdResult.statusCode != 0 || cmdResult.resultString.matches("Key not found")) {
+        if (cmdResult == null || cmdResult.resultString == null
+                || cmdResult.statusCode != 0 || cmdResult.resultString.matches("Key not found")) {
             return null;
         }
         Map<String, String> clientIpRecvAddrMap = new HashMap<>();
@@ -529,7 +519,9 @@ public class OGCmdExecuter {
         while (matcher.find()) {
             String keyValue = matcher.group(1);
             String[] kv = keyValue.split("\\s+");
-            clientIpRecvAddrMap.put(kv[0], kv[1]);
+            if (kv.length >= 2) {
+                clientIpRecvAddrMap.put(kv[0], kv[1]);
+            }
         }
         return clientIpRecvAddrMap;
     }
@@ -560,18 +552,18 @@ public class OGCmdExecuter {
      * CmdResult
      */
     public CmdResult getClusterStatus() {
-        return cmctlQuery("-v");
+        return execWithEnv("cm_ctl", "query", "-v");
     }
     
     /**
      * @Title: getNodeStatus
      * @Description:
-     * Get node status by executing cm_ctl query -v -i nodeId.
+     * Get node status by executing cm_ctl query -v -n nodeId.
      * @param nodeId
      * @return
      * CmdResult
      */
     public CmdResult getNodeStatus(int nodeId) {
-        return cmctlQuery("-v -n " + nodeId);
+        return execWithEnv("cm_ctl", "query", "-v", "-n", String.valueOf(nodeId));
     }
 }

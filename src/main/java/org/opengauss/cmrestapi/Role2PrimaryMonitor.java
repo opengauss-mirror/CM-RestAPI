@@ -170,6 +170,9 @@ public class Role2PrimaryMonitor implements Runnable {
                     continue;
                 }
                 Map<String, String> ipPortRecvAddrs = ogCmdExecuter.getRecvAddrList();
+                if (ipPortRecvAddrs == null || ipPortRecvAddrs.isEmpty()) {
+                    continue;
+                }
                 Collection<String> recvAddrList = ipPortRecvAddrs.values();
                 int i = 0;
                 for (String url : recvAddrList) {

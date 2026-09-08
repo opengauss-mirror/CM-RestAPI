@@ -27,6 +27,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.context.ApplicationContext;
 import org.springframework.boot.SpringApplication;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 
 import java.io.File;
 import java.net.Inet4Address;
@@ -69,31 +70,35 @@ import com.google.gson.Gson;
 @RestController
 @RequestMapping("/CMRestAPI")
 public class CMRestAPIServer {
-    private static final String[] IP_HEADER_CANDIDATES = {
-            "X-Forwarded-For",
-            "Proxy-Client-IP",
-            "WL-Proxy-Client-IP",
-            "HTTP_X_FORWARDED_FOR",
-            "HTTP_X_FORWARDED",
-            "HTTP_X_CLUSTER_CLIENT_IP",
-            "HTTP_CLIENT_IP",
-            "HTTP_FORWARDED_FOR",
-            "HTTP_FORWARDED",
-            "HTTP_VIA",
-            "REMOTE_ADDR"
-    };
+    private static final String X_FORWARDED_FOR_HEADER = "X-Forwarded-For";
 
     /**
      * Pattern for validating string parameters: only allows a-z, A-Z, 0-9, -, _
      */
     private static final Pattern STRING_PARAMETER_PATTERN = Pattern.compile("^[-a-zA-Z_0-9]+$");
+
+    /**
+     * Pattern for node id: digits only
+     */
+    private static final Pattern NODE_ID_PATTERN = Pattern.compile("^[0-9]+$");
+
+    /**
+     * Pattern for config value: allows path-like values (e.g. /data/gaussdb, host:5432)
+     */
+    private static final Pattern CONFIG_VALUE_PATTERN = Pattern.compile("^[-a-zA-Z0-9._/:]+$");
     private static final String NODE_METRICS_INITIALIZING_MSG = "Node metrics are initializing";
     private static final String NODE_MEMORY_READ_FAILED_MSG = "Failed to read node memory metrics";
     private static final String NODE_CPU_READ_FAILED_MSG = "Failed to read node CPU metrics";
     private static final String NODE_NFS_READ_FAILED_MSG = "Failed to read node NFS I/O metrics";
+    private static final String INTERNAL_ERROR_MSG = "Internal server error";
+    private static final String COMMAND_FAILED_MSG = "Command execution failed";
+    private static final String COMMAND_TIMEOUT_MSG = "Command execution timed out";
 
     @Autowired
     private ApplicationContext context;
+    @Value("${cmrestapi.trusted-proxies:}")
+    private String trustedProxiesConfig;
+    private Set<String> trustedProxies = Collections.emptySet();
     private final String UNKNOWN = "unknown";
     private final String LOCALHOST = "127.0.0.1";
     private final String LOCALHOST_IPV6 = "0:0:0:0:0:0:0:1";
@@ -154,8 +159,27 @@ public class CMRestAPIServer {
 
     @PostConstruct
     public void initNodeMetricCollector() {
+        initTrustedProxies();
         metricCollector.start();
         logger.info("Started node metric collector thread.");
+    }
+
+    private void initTrustedProxies() {
+        if (trustedProxiesConfig == null || trustedProxiesConfig.trim().isEmpty()) {
+            trustedProxies = Collections.emptySet();
+            logger.info("Trusted proxies not configured; client IP will use direct remote address only.");
+            return;
+        }
+
+        Set<String> proxies = new HashSet<>();
+        for (String proxy : trustedProxiesConfig.split(SEPARATOR)) {
+            String normalizedProxy = normalizeIp(proxy).orElse(null);
+            if (normalizedProxy != null && !normalizedProxy.isEmpty()) {
+                proxies.add(normalizedProxy);
+            }
+        }
+        trustedProxies = Collections.unmodifiableSet(proxies);
+        logger.info("Configured trusted proxies for X-Forwarded-For parsing: {}", trustedProxies);
     }
 
     @PreDestroy
@@ -233,37 +257,57 @@ public class CMRestAPIServer {
     }
 
     private String getClientIp(HttpServletRequest request) {
-        String ipAddress = null;
-        /* 
-         * In the multi-proxy scenario, the header is extracted to
-         * obtain the IP address list, and the first IP address is taken.
-         */
-        for (String header : IP_HEADER_CANDIDATES) {
-            String ipList = request.getHeader(header);
-            if (ipList == null || ipList.length() == 0 || UNKNOWN.equalsIgnoreCase(ipList)) {
-                continue;
+        String remoteAddr = normalizeIp(request.getRemoteAddr()).orElse("");
+        String ipAddress;
+
+        if (!trustedProxies.isEmpty() && isTrustedProxy(remoteAddr)) {
+            ipAddress = extractClientIpFromForwardedFor(request.getHeader(X_FORWARDED_FOR_HEADER))
+                .orElse(remoteAddr);
+            if (ipAddress.isEmpty() || UNKNOWN.equalsIgnoreCase(ipAddress)) {
+                ipAddress = remoteAddr;
             }
-            ipAddress = ipList.split(SEPARATOR)[0];
+        } else {
+            ipAddress = remoteAddr;
         }
 
-        /* 
-         * The getRemoteAddr method is used to obtain
-         * the IP address without a proxy or SLB.
-         */
-        if (ipAddress == null || ipAddress.length() == 0 || UNKNOWN.equalsIgnoreCase(ipAddress)) {
-            ipAddress = request.getRemoteAddr();
-        }
+        return resolveLocalhost(ipAddress);
+    }
 
-        /* 
-         * If the local IP address is used, the local IP
-         * address is configured based on the NIC.
-         */
+    private boolean isTrustedProxy(String remoteAddr) {
+        return remoteAddr != null && trustedProxies.contains(remoteAddr);
+    }
+
+    private Optional<String> extractClientIpFromForwardedFor(String forwardedFor) {
+        if (forwardedFor == null || forwardedFor.isEmpty()) {
+            return Optional.empty();
+        }
+        for (String part : forwardedFor.split(SEPARATOR)) {
+            Optional<String> ip = normalizeIp(part);
+            if (ip.isPresent() && !ip.get().isEmpty() && !UNKNOWN.equalsIgnoreCase(ip.get())) {
+                return ip;
+            }
+        }
+        return Optional.empty();
+    }
+
+    private Optional<String> normalizeIp(String ip) {
+        if (ip == null) {
+            return Optional.empty();
+        }
+        String trimmed = ip.trim();
+        if (trimmed.startsWith("::ffff:")) {
+            return Optional.of(trimmed.substring("::ffff:".length()));
+        }
+        return Optional.of(trimmed);
+    }
+
+    private String resolveLocalhost(String ipAddress) {
         if (LOCALHOST.equals(ipAddress) || LOCALHOST_IPV6.equals(ipAddress)) {
             try {
-                ipAddress = Inet4Address.getLocalHost().getHostAddress();
+                return Inet4Address.getLocalHost().getHostAddress();
             } catch (UnknownHostException e) {
-                ipAddress = "localhost";
                 logger.error("Error when get localhost ip.\nDetail:", e.getMessage());
+                return "localhost";
             }
         }
         return ipAddress;
@@ -321,18 +365,62 @@ public class CMRestAPIServer {
     }
 
     /**
+     * Validate config value: broader than string parameters; allows . / : for paths and host:port.
+     */
+    private Optional<ResponseEntity<String>> validateConfigValueParameter(String paramValue, String paramName,
+        boolean isAllowEmpty) {
+        if (isAllowEmpty && (paramValue == null || paramValue.isEmpty())) {
+            return Optional.empty();
+        }
+        if (paramValue == null || paramValue.isEmpty()) {
+            return Optional.of(buildErrorResponse(400,
+                "Parameter " + paramName + " is null or empty",
+                HttpStatus.BAD_REQUEST));
+        }
+
+        if (!CONFIG_VALUE_PATTERN.matcher(paramValue).matches()) {
+            return Optional.of(buildErrorResponse(400,
+                "Invalid param",
+                HttpStatus.BAD_REQUEST));
+        }
+
+        return Optional.empty();
+    }
+
+    /**
+     * Validate node id parameter: digits only when non-empty.
+     */
+    private Optional<ResponseEntity<String>> validateNodeIdParameter(String paramValue, String paramName,
+        boolean isAllowEmpty) {
+        if (isAllowEmpty && (paramValue == null || paramValue.isEmpty())) {
+            return Optional.empty();
+        }
+        if (paramValue == null || paramValue.isEmpty()) {
+            return Optional.of(buildErrorResponse(400,
+                "Parameter " + paramName + " is null or empty",
+                HttpStatus.BAD_REQUEST));
+        }
+        if (!NODE_ID_PATTERN.matcher(paramValue.trim()).matches()) {
+            return Optional.of(buildErrorResponse(400,
+                "Invalid param",
+                HttpStatus.BAD_REQUEST));
+        }
+        return Optional.empty();
+    }
+
+    /**
      * @Title: checkAppWhiteList
      * @Description:
      * Check whether client ip is in appWhiteList.
-     * Notice: if the appWhiteListFile does not exist, the verification
-     * is not required, then return true.
-     * @param request
-     * @return
-     * boolean
+     * Deny access when the whitelist file is not configured or does not exist.
+     * @param clientIp Client IP
+     * @return true if the client IP is allowed
      */
     private boolean checkAppWhiteList(String clientIp) {
         if (CMRestAPI.appWhiteListFile == null || !new File(CMRestAPI.appWhiteListFile).exists()) {
-            return true;
+            logger.warn("App whitelist file is not configured or does not exist, "
+                    + "denying access for client {}", clientIp);
+            return false;
         }
         if (CMRestAPI.appWhiteListFileModified()) {
             CMRestAPI.getAppWhiteList();
@@ -387,6 +475,22 @@ public class CMRestAPIServer {
                 .body(response.toJson());
     }
 
+    private ResponseEntity<String> buildInternalErrorResponse(String logContext, Exception e) {
+        logger.error("{}: {}", logContext, e.getMessage(), e);
+        return buildErrorResponse(500, INTERNAL_ERROR_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+
+    private ResponseEntity<String> buildCommandErrorResponse(String logContext, CmdResult cmdResult) {
+        int statusCode = cmdResult != null ? cmdResult.statusCode : 500;
+        String output = cmdResult != null ? cmdResult.resultString : null;
+        logger.error("{}: statusCode={}, output={}", logContext, statusCode, output);
+        if (statusCode == 124) {
+            return buildErrorResponse(statusCode, COMMAND_TIMEOUT_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+        int responseCode = statusCode > 0 ? statusCode : 500;
+        return buildErrorResponse(responseCode, COMMAND_FAILED_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+
     /**
      * @Title: getClusterStatus
      * @Description:
@@ -405,16 +509,11 @@ public class CMRestAPIServer {
         }
         CmdResult cmdResult = ogCmdExcuter.getClusterStatus();
         if (cmdResult == null) {
-            return buildErrorResponse(500, "Exec query command failed!", HttpStatus.INTERNAL_SERVER_ERROR);
+            logger.error("Exec query command failed: cmdResult is null");
+            return buildErrorResponse(500, COMMAND_FAILED_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
         }
         if (cmdResult.statusCode != 0) {
-            String errorMsg;
-            if (cmdResult.statusCode == 124) {
-                errorMsg = "Exec query command timeout!";
-            } else {
-                errorMsg = cmdResult.resultString != null ? cmdResult.resultString : "Unknown error";
-            }
-            return buildErrorResponse(cmdResult.statusCode, errorMsg, HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildCommandErrorResponse("Failed to get cluster status", cmdResult);
         }
         ClusterStatus clusterStatus = new ClusterStatus();
         String[] nodesStatus = cmdResult.resultString.split("\\s+-{70,}\\s+");
@@ -476,13 +575,11 @@ public class CMRestAPIServer {
 
         CmdResult cmdResult = ogCmdExcuter.cmctlQuery();
         if (cmdResult == null) {
-            return buildErrorResponse(500, "failed to get GR cluster status!", HttpStatus.INTERNAL_SERVER_ERROR);
+            logger.error("Failed to get GR cluster status: cmdResult is null");
+            return buildErrorResponse(500, COMMAND_FAILED_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
         }
         if (cmdResult.statusCode != 0 || cmdResult.resultString == null || cmdResult.resultString.trim().isEmpty()) {
-            logger.error("cm_ctl query -Cvipdw failed, statusCode: {}, output: {}", cmdResult.statusCode,
-                    cmdResult.resultString);
-            String errorMsg = cmdResult.resultString != null ? cmdResult.resultString : "cm_ctl query -Cvipdw failed";
-            return buildErrorResponse(cmdResult.statusCode, errorMsg, HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildCommandErrorResponse("cm_ctl query -Cvipdw failed", cmdResult);
         }
 
         GRClusterStatus grStatus = parseGRClusterStatus(cmdResult.resultString);
@@ -615,12 +712,11 @@ public class CMRestAPIServer {
                     .body("{\"msg\": \"Exec query command failed!\"}");
         }
         if (cmdResult.statusCode != 0) {
-            String msg = null;
-            if (cmdResult.statusCode == 124) {
-                msg = "{\"msg\": \"Exec query command timeout!\"}";
-            } else {
-                msg = cmdResult.resultString;
-            }
+            logger.error("Failed to get node status: statusCode={}, output={}",
+                    cmdResult.statusCode, cmdResult.resultString);
+            String msg = cmdResult.statusCode == 124
+                    ? "{\"msg\": \"" + COMMAND_TIMEOUT_MSG + "\"}"
+                    : "{\"msg\": \"" + COMMAND_FAILED_MSG + "\"}";
             return ResponseEntity
                     .status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(msg);
@@ -669,16 +765,11 @@ public class CMRestAPIServer {
 
         CmdResult cmdResult = ogCmdExcuter.getstatus();
         if (cmdResult == null) {
-            return buildErrorResponse(500, "Exec query command failed!", HttpStatus.INTERNAL_SERVER_ERROR);
+            logger.error("Exec query command failed: cmdResult is null");
+            return buildErrorResponse(500, COMMAND_FAILED_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
         }
         if (cmdResult.statusCode != 0) {
-            String errorMsg;
-            if (cmdResult.statusCode == 124) {
-                errorMsg = "Exec query command timeout!";
-            } else {
-                errorMsg = cmdResult.resultString != null ? cmdResult.resultString : "Unknown error";
-            }
-            return buildErrorResponse(cmdResult.statusCode, errorMsg, HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildCommandErrorResponse("Failed to get GR node status", cmdResult);
         }
 
         GrStatus grStatus = parseOGRecorderNodeStatus(cmdResult.resultString);
@@ -1083,12 +1174,11 @@ public class CMRestAPIServer {
                     .body("{\"msg\": \"Exec put command failed!\"}");
         }
         if (cmdResult.statusCode != 0) {
-            String msg = null;
-            if (cmdResult.statusCode == 124) {
-                msg = "{\"msg\": \"Exec put command timeout!\"}";
-            } else {
-                msg = cmdResult.resultString;
-            }
+            logger.error("Failed to save receive endpoint: statusCode={}, output={}",
+                    cmdResult.statusCode, cmdResult.resultString);
+            String msg = cmdResult.statusCode == 124
+                    ? "{\"msg\": \"" + COMMAND_TIMEOUT_MSG + "\"}"
+                    : "{\"msg\": \"" + COMMAND_FAILED_MSG + "\"}";
             return ResponseEntity
                     .status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(msg);
@@ -1181,12 +1271,11 @@ public class CMRestAPIServer {
                     .body("{\"msg\": \"Exec delete command failed!\"}");
         }
         if (cmdResult.statusCode != 0) {
-            String msg = null;
-            if (cmdResult.statusCode == 124) {
-                msg = "{\"msg\": \"Exec delete command timeout!\"}";
-            } else {
-                msg = cmdResult.resultString;
-            }
+            logger.error("Failed to delete receive endpoint: statusCode={}, output={}",
+                    cmdResult.statusCode, cmdResult.resultString);
+            String msg = cmdResult.statusCode == 124
+                    ? "{\"msg\": \"" + COMMAND_TIMEOUT_MSG + "\"}"
+                    : "{\"msg\": \"" + COMMAND_FAILED_MSG + "\"}";
             return ResponseEntity
                     .status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(msg);
@@ -1248,7 +1337,7 @@ public class CMRestAPIServer {
 
             Path logDir = Paths.get(LogPath, "log");
             if (!Files.exists(logDir) || !Files.isDirectory(logDir)) {
-                return buildErrorResponse(500, "Log directory does not exist: " + LogPath + "/log",
+                return buildErrorResponse(500, "Log directory is not available",
                                         HttpStatus.INTERNAL_SERVER_ERROR);
             }
 
@@ -1308,12 +1397,9 @@ public class CMRestAPIServer {
                     logFiles.size(), maxResults, filter, sortBy, totalFiles);
             return buildSuccessResponse(result);
         } catch (IOException e) {
-            logger.error("Failed to read log directory: {}", e.getMessage());
-            return buildErrorResponse(500, "Failed to read log directory: " + e.getMessage(),
-                                    HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Failed to read log directory", e);
         } catch (Exception e) {
-            logger.error("Unexpected error while getting log files: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while getting log files", e);
         }
     }
 
@@ -1371,11 +1457,10 @@ public class CMRestAPIServer {
                 }
                 String cfgPath = Paths.get(grHome, "cfg", "gr_inst.ini").toString();
                 if (!Files.exists(Paths.get(cfgPath))) {
-                    return buildErrorResponse(500, "gr_inst.ini does not exist: " + cfgPath,
+                    return buildErrorResponse(500, "Configuration file not found",
                                             HttpStatus.INTERNAL_SERVER_ERROR);
                 }
                 String cfgContent = Files.readString(Paths.get(cfgPath));
-                logger.info("cfgContent: " + cfgContent);
                 String value = parseGrConfigValueByFileContent(cfgContent, "DATA_FILE_PATH");
                 if (value == null || value.trim().isEmpty()) {
                     return buildErrorResponse(500, "DATA_FILE_PATH variable is not set in gr_inst.ini!",
@@ -1386,7 +1471,7 @@ public class CMRestAPIServer {
 
             Path basePath = Paths.get(path);
             if (!Files.exists(basePath) || !Files.isDirectory(basePath)) {
-                return buildErrorResponse(500, "DATA_FILE_PATH does not exist: " + path,
+                return buildErrorResponse(500, "Data path is not available",
                                         HttpStatus.INTERNAL_SERVER_ERROR);
             }
 
@@ -1478,11 +1563,9 @@ public class CMRestAPIServer {
 
             return buildSuccessResponse(result);
         } catch (IOException e) {
-            logger.error("Failed to read worm file directory: {}", e.getMessage());
-            return buildErrorResponse(500, "Failed to read worm file directory: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Failed to read worm file directory", e);
         } catch (Exception e) {
-            logger.error("Unexpected error while getting worm files: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while getting worm files", e);
         }
     }
 
@@ -1538,11 +1621,10 @@ public class CMRestAPIServer {
                 }
                 String cfgPath = Paths.get(grHome, "cfg", "gr_inst.ini").toString();
                 if (!Files.exists(Paths.get(cfgPath))) {
-                    return buildErrorResponse(500, "gr_inst.ini does not exist: " + cfgPath,
+                    return buildErrorResponse(500, "Configuration file not found",
                                             HttpStatus.INTERNAL_SERVER_ERROR);
                 }
                 String cfgContent = Files.readString(Paths.get(cfgPath));
-                logger.info("cfgContent: " + cfgContent);
                 String value = parseGrConfigValueByFileContent(cfgContent, "DATA_FILE_PATH");
                 if (value == null || value.trim().isEmpty()) {
                     return buildErrorResponse(500, "DATA_FILE_PATH variable is not set in gr_inst.ini!",
@@ -1553,7 +1635,7 @@ public class CMRestAPIServer {
 
             Path logDir = Paths.get(path);
             if (!Files.exists(logDir) || !Files.isDirectory(logDir)) {
-                return buildErrorResponse(500, "DATA_FILE_PATH directory does not exist: " + path,
+                return buildErrorResponse(500, "Data path is not available",
                                         HttpStatus.INTERNAL_SERVER_ERROR);
             }
 
@@ -1586,13 +1668,9 @@ public class CMRestAPIServer {
                     directoryStatsList.size(), totalStats.getFileCount(), totalStats.getTotalSize());
             return buildSuccessResponse(response);
         } catch (IOException e) {
-            logger.error("Failed to read directory for statistics: {}", e.getMessage());
-            return buildErrorResponse(500, "Failed to read directory for statistics: " + e.getMessage(),
-                                    HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Failed to read directory for statistics", e);
         } catch (Exception e) {
-            logger.error("Unexpected error while getting worm statistics: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(),
-                                    HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while getting worm statistics", e);
         }
     }
 
@@ -1656,7 +1734,7 @@ public class CMRestAPIServer {
 
             Path logDir = Paths.get(grHome, "log");
             if (!Files.exists(logDir) || !Files.isDirectory(logDir)) {
-                return buildErrorResponse(500, "Log directory does not exist: " + logDir.toString(),
+                return buildErrorResponse(500, "Log directory is not available",
                                         HttpStatus.INTERNAL_SERVER_ERROR);
             }
 
@@ -1676,7 +1754,7 @@ public class CMRestAPIServer {
             }
 
             if (!Files.exists(requestedPath) || !Files.isRegularFile(requestedPath)) {
-                return buildErrorResponse(404, "Log file not found: " + requestedPath.toString(),
+                return buildErrorResponse(404, "Log file not found",
                                         HttpStatus.NOT_FOUND);
             }
 
@@ -1729,11 +1807,9 @@ public class CMRestAPIServer {
 
             return buildSuccessResponse(response);
         } catch (IOException e) {
-            logger.error("Failed to read log file {}: {}", file, e.getMessage());
-            return buildErrorResponse(500, "Failed to read log file: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Failed to read log file: " + file, e);
         } catch (Exception e) {
-            logger.error("Unexpected error while getting log content for file {}: {}", file, e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while getting log content for file: " + file, e);
         }
     }
 
@@ -1756,22 +1832,18 @@ public class CMRestAPIServer {
         try {
             CmdResult cmdResult = ogCmdExcuter.performance();
             if (cmdResult == null || cmdResult.statusCode != 0) {
-                String errorMsg = "Failed to get performance stats: "
-                        + (cmdResult != null ? cmdResult.resultString : "null");
-                logger.error(errorMsg);
-                return buildErrorResponse(500, errorMsg, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Failed to get performance stats", cmdResult);
             }
 
             List<GrPerformanceStat> stats = parseGrPerformance(cmdResult.resultString);
             logger.info("Returned {} performance stats", stats.size());
             return buildSuccessResponse(stats);
         } catch (Exception e) {
-            logger.error("Unexpected error while getting performance stats: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while getting performance stats", e);
         }
     }
 
-    @GetMapping("/setCmCfg")
+    @PutMapping("/setCmCfg")
     ResponseEntity<String> setCmConf(
             HttpServletRequest request,
             @RequestParam(value = "mode", required = true) String mode,
@@ -1803,15 +1875,16 @@ public class CMRestAPIServer {
             return buildErrorResponse(400, "invalid mode", HttpStatus.BAD_REQUEST);
         }
 
+        String trimmedName = name.trim();
+        String trimmedValue = (value != null) ? value.trim() : "";
+
         Optional<ResponseEntity<String>> stringValidationError = validateStringParameter(mode, "mode", false)
-            .or(() -> validateStringParameter(name, "name", false));
+            .or(() -> validateStringParameter(name, "name", false))
+            .or(() -> validateConfigValueParameter(trimmedValue, "value", false));
         if (stringValidationError.isPresent()) {
             return stringValidationError.get();
         }
 
-        // Trim name and value to avoid leading/trailing spaces
-        String trimmedName = name.trim();
-        String trimmedValue = (value != null) ? value.trim() : "";
         // Validate parameter name format (only alphanumeric and underscore, cannot start/end with underscore)
         if (!trimmedName.matches("^[a-zA-Z0-9][a-zA-Z0-9_]*[a-zA-Z0-9]$|^[a-zA-Z0-9]$")) {
             return buildErrorResponse(400, "Invalid parameter name format. Parameter name can only contain letters, numbers, and underscores, and cannot start or end with underscore", HttpStatus.BAD_REQUEST);
@@ -1820,22 +1893,19 @@ public class CMRestAPIServer {
         try {
             CmdResult setResult = ogCmdExcuter.setCmConfig(mode, trimmedName, trimmedValue);
             if (setResult.statusCode != 0) {
-                String errorMsg = "Failed to set cm config: " + setResult.resultString;
-                logger.error(errorMsg);
-                return buildErrorResponse(500, errorMsg, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Failed to set cm config", setResult);
             }
 
             Map<String, String> result = new HashMap<>();
-            result.put("message", setResult.resultString);
+            result.put("message", "Configuration updated successfully");
             logger.info("Successfully set cm config: mode={}, name={}", mode, name);
             return buildSuccessResponse(result);
         } catch (Exception e) {
-            logger.error("Unexpected error while setting cm config: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while setting cm config", e);
         }
     }
 
-    @GetMapping("/reloadCmCfg")
+    @PostMapping("/reloadCmCfg")
     ResponseEntity<String> reloadCmConf(
             HttpServletRequest request,
             @RequestParam(value = "mode") String mode) {
@@ -1865,22 +1935,19 @@ public class CMRestAPIServer {
         try {
             CmdResult reloadResult = ogCmdExcuter.reloadCmConfig(mode);
             if (reloadResult.statusCode != 0) {
-                String errorMsg = "Failed to reload cm config: " + reloadResult.resultString;
-                logger.error(errorMsg);
-                return buildErrorResponse(500, errorMsg, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Failed to reload cm config", reloadResult);
             }
 
             Map<String, String> result = new HashMap<>();
-            result.put("message", reloadResult.resultString);
+            result.put("message", "Configuration reloaded successfully");
             logger.info("Successfully reloaded cm config: mode={}", mode);
             return buildSuccessResponse(result);
         } catch (Exception e) {
-            logger.error("Unexpected error while reloading cm config: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while reloading cm config", e);
         }
     }
 
-    @GetMapping("/setGrCfg")
+    @PutMapping("/setGrCfg")
     ResponseEntity<String> setGrConf(
             HttpServletRequest request,
             @RequestParam(value = "name", required = true) String name,
@@ -1909,21 +1976,25 @@ public class CMRestAPIServer {
         if (nameValidationError.isPresent()) {
             return nameValidationError.get();
         }
+        String trimmedValue = (value != null) ? value.trim() : "";
+        Optional<ResponseEntity<String>> valueValidationError =
+            validateConfigValueParameter(trimmedValue, "value", false);
+        if (valueValidationError.isPresent()) {
+            return valueValidationError.get();
+        }
+
         try {
-            CmdResult setResult = ogCmdExcuter.setGrConfig(name, value);
+            CmdResult setResult = ogCmdExcuter.setGrConfig(name.trim(), trimmedValue);
             if (setResult.statusCode != 0) {
-                String errorMsg = "Failed to set gr config: " + setResult.resultString;
-                logger.error(errorMsg);
-                return buildErrorResponse(500, errorMsg, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Failed to set gr config", setResult);
             }
 
             Map<String, String> result = new HashMap<>();
-            result.put("message", setResult.resultString);
+            result.put("message", "Configuration updated successfully");
             logger.info("Successfully set gr config: name={}", name);
             return buildSuccessResponse(result);
         } catch (Exception e) {
-            logger.error("Unexpected error while setting gr config: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while setting gr config", e);
         }
     }
 
@@ -1965,9 +2036,7 @@ public class CMRestAPIServer {
         try {
             CmdResult cmdResult = ogCmdExcuter.getCmConfig(mode, name);
             if (cmdResult.statusCode != 0) {
-                String errorMsg = "Failed to get cm config: " + cmdResult.resultString;
-                logger.error(errorMsg);
-                return buildErrorResponse(500, errorMsg, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Failed to get cm config", cmdResult);
             }
 
             String value = parseCmConfigValue(cmdResult.resultString, name);
@@ -1981,8 +2050,7 @@ public class CMRestAPIServer {
             logger.info("Successfully got cm config: mode={}, name={}, value={}", mode, name, result.get("value"));
             return buildSuccessResponse(result);
         } catch (Exception e) {
-            logger.error("Unexpected error while getting cm config: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while getting cm config", e);
         }
     }
 
@@ -2013,9 +2081,7 @@ public class CMRestAPIServer {
         try {
             CmdResult cmdResult = ogCmdExcuter.getGrConfig(name);
             if (cmdResult.statusCode != 0) {
-                String errorMsg = "Failed to get gr config: " + cmdResult.resultString;
-                logger.error(errorMsg);
-                return buildErrorResponse(500, errorMsg, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Failed to get gr config", cmdResult);
             }
 
             String value = parseConfigValue(cmdResult.resultString);
@@ -2029,12 +2095,11 @@ public class CMRestAPIServer {
             logger.info("Successfully got gr config: name={}, value={}", name, result.get("value"));
             return buildSuccessResponse(result);
         } catch (Exception e) {
-            logger.error("Unexpected error while getting gr config: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while getting gr config", e);
         }
     }
 
-    @GetMapping("/stop")
+    @PostMapping("/stop")
     ResponseEntity<String> stopImpl(
             HttpServletRequest request,
             @RequestParam(value = "node", required = false, defaultValue = "") String node) {
@@ -2054,7 +2119,7 @@ public class CMRestAPIServer {
             }
         }
 
-        Optional<ResponseEntity<String>> nodeValidationError = validateStringParameter(node, "node", true);
+        Optional<ResponseEntity<String>> nodeValidationError = validateNodeIdParameter(node, "node", true);
         if (nodeValidationError.isPresent()) {
             return nodeValidationError.get();
         }
@@ -2070,25 +2135,24 @@ public class CMRestAPIServer {
             }
 
             if (cmdResult == null) {
-                return buildErrorResponse(500, "Exec stop command failed!", HttpStatus.INTERNAL_SERVER_ERROR);
+                logger.error("Exec stop command failed: cmdResult is null");
+                return buildErrorResponse(500, COMMAND_FAILED_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
             }
 
             if (cmdResult.statusCode != 0) {
-                logger.error("Stop command failed: {}", cmdResult.resultString);
-                return buildErrorResponse(500, cmdResult.resultString, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Stop command failed", cmdResult);
             }
 
             Map<String, String> result = new HashMap<>();
-            result.put("message", cmdResult.resultString);
-            logger.info("Successfully stopped: {}", cmdResult.resultString);
+            result.put("message", "Stop operation completed successfully");
+            logger.info("Successfully stopped cluster or node");
             return buildSuccessResponse(result);
         } catch (Exception e) {
-            logger.error("Unexpected error while stopping: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while stopping", e);
         }
     }
 
-    @GetMapping("/start")
+    @PostMapping("/start")
     ResponseEntity<String> startImpl(
             HttpServletRequest request,
             @RequestParam(value = "node", required = false, defaultValue = "") String node) {
@@ -2108,7 +2172,7 @@ public class CMRestAPIServer {
             }
         }
 
-        Optional<ResponseEntity<String>> nodeValidationError = validateStringParameter(node, "node", true);
+        Optional<ResponseEntity<String>> nodeValidationError = validateNodeIdParameter(node, "node", true);
         if (nodeValidationError.isPresent()) {
             return nodeValidationError.get();
         }
@@ -2124,25 +2188,24 @@ public class CMRestAPIServer {
             }
 
             if (cmdResult == null) {
-                return buildErrorResponse(500, "Exec start command failed!", HttpStatus.INTERNAL_SERVER_ERROR);
+                logger.error("Exec start command failed: cmdResult is null");
+                return buildErrorResponse(500, COMMAND_FAILED_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
             }
 
             if (cmdResult.statusCode != 0) {
-                logger.error("Start command failed: {}", cmdResult.resultString);
-                return buildErrorResponse(500, cmdResult.resultString, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Start command failed", cmdResult);
             }
 
             Map<String, String> result = new HashMap<>();
-            result.put("message", cmdResult.resultString);
-            logger.info("Successfully started: {}", cmdResult.resultString);
+            result.put("message", "Start operation completed successfully");
+            logger.info("Successfully started cluster or node");
             return buildSuccessResponse(result);
         } catch (Exception e) {
-            logger.error("Unexpected error while starting: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while starting", e);
         }
     }
 
-    @GetMapping("/switchover")
+    @PostMapping("/switchover")
     ResponseEntity<String> switchoverImpl(
             HttpServletRequest request,
             @RequestParam(value = "node", required = true) String node) {
@@ -2162,7 +2225,7 @@ public class CMRestAPIServer {
             }
         }
 
-        Optional<ResponseEntity<String>> nodeValidationError = validateStringParameter(node, "node", false);
+        Optional<ResponseEntity<String>> nodeValidationError = validateNodeIdParameter(node, "node", false);
         if (nodeValidationError.isPresent()) {
             return nodeValidationError.get();
         }
@@ -2172,21 +2235,20 @@ public class CMRestAPIServer {
             CmdResult cmdResult = ogCmdExcuter.switchover(node);
 
             if (cmdResult == null) {
-                return buildErrorResponse(500, "Exec switchover command failed!", HttpStatus.INTERNAL_SERVER_ERROR);
+                logger.error("Exec switchover command failed: cmdResult is null");
+                return buildErrorResponse(500, COMMAND_FAILED_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
             }
 
             if (cmdResult.statusCode != 0) {
-                logger.error("Switchover command failed: {}", cmdResult.resultString);
-                return buildErrorResponse(500, cmdResult.resultString, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Switchover command failed", cmdResult);
             }
 
             Map<String, String> result = new HashMap<>();
-            result.put("message", cmdResult.resultString);
-            logger.info("Successfully switchover: {}", cmdResult.resultString);
+            result.put("message", "Switchover operation completed successfully");
+            logger.info("Successfully completed switchover for node {}", node);
             return buildSuccessResponse(result);
         } catch (Exception e) {
-            logger.error("Unexpected error while switchover: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while switchover", e);
         }
     }
 
@@ -2210,12 +2272,12 @@ public class CMRestAPIServer {
             CmdResult cmdResult = ogCmdExcuter.datausage();
 
             if (cmdResult == null) {
-                return buildErrorResponse(500, "Exec usage command failed!", HttpStatus.INTERNAL_SERVER_ERROR);
+                logger.error("Exec usage command failed: cmdResult is null");
+                return buildErrorResponse(500, COMMAND_FAILED_MSG, HttpStatus.INTERNAL_SERVER_ERROR);
             }
 
             if (cmdResult.statusCode != 0) {
-                logger.error("Usage command failed: {}", cmdResult.resultString);
-                return buildErrorResponse(500, cmdResult.resultString, HttpStatus.INTERNAL_SERVER_ERROR);
+                return buildCommandErrorResponse("Usage command failed", cmdResult);
             }
 
             Map<String, String> result = parseDataUsage(cmdResult.resultString);
@@ -2227,8 +2289,7 @@ public class CMRestAPIServer {
             logger.info("Successfully got usage info");
             return buildSuccessResponse(result);
         } catch (Exception e) {
-            logger.error("Unexpected error while getting usage: {}", e.getMessage());
-            return buildErrorResponse(500, "Unexpected error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return buildInternalErrorResponse("Unexpected error while getting usage", e);
         }
     }
 }
